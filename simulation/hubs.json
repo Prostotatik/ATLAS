@@ -1,0 +1,8 @@
+{
+  "maxImagesPerHub": 10,
+  "hubs": [
+    { "slug": "hub_1", "macAddress": "SIM:HUB_1" },
+    { "slug": "hub_2", "macAddress": "SIM:HUB_2" },
+    { "slug": "hub_3", "macAddress": "SIM:HUB_3" }
+  ]
+}

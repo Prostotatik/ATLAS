@@ -1,0 +1,13 @@
+rules_version = '2';
+
+// WIDE-OPEN rules — per project decision:
+// "вообще поубирай правила защиты чтобы не парится".
+// Anyone who knows the Firebase project id can read and write every
+// document. If/when this ever goes public, lock this down.
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /{document=**} {
+      allow read, write: if true;
+    }
+  }
+}

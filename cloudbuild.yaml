@@ -1,0 +1,40 @@
+steps:
+  - name: 'gcr.io/cloud-builders/docker'
+    args:
+      - 'build'
+      - '--build-arg'
+      - 'GOOGLE_MAPS_API_KEY=$_GOOGLE_MAPS_API_KEY'
+      - '-t'
+      - 'gcr.io/$PROJECT_ID/atlas:$COMMIT_SHA'
+      - '-t'
+      - 'gcr.io/$PROJECT_ID/atlas:latest'
+      - '.'
+
+  - name: 'gcr.io/cloud-builders/docker'
+    args: ['push', 'gcr.io/$PROJECT_ID/atlas:$COMMIT_SHA']
+
+  - name: 'gcr.io/cloud-builders/docker'
+    args: ['push', 'gcr.io/$PROJECT_ID/atlas:latest']
+
+  - name: 'gcr.io/google.com/cloudsdktool/cloud-sdk'
+    entrypoint: gcloud
+    args:
+      - 'run'
+      - 'deploy'
+      - 'atlas'
+      - '--image'
+      - 'gcr.io/$PROJECT_ID/atlas:$COMMIT_SHA'
+      - '--region'
+      - 'asia-southeast1'
+      - '--platform'
+      - 'managed'
+      - '--allow-unauthenticated'
+      - '--port'
+      - '8080'
+
+substitutions:
+  _GOOGLE_MAPS_API_KEY: ''
+
+images:
+  - 'gcr.io/$PROJECT_ID/atlas:$COMMIT_SHA'
+  - 'gcr.io/$PROJECT_ID/atlas:latest'

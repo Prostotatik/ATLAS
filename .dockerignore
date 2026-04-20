@@ -1,0 +1,14 @@
+build/
+.dart_tool/
+.idea/
+.vscode/
+.pub-cache/
+*.iml
+.env
+.git/
+android/
+ios/
+linux/
+macos/
+windows/
+test/
