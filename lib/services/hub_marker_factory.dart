@@ -33,19 +33,19 @@ class HubMarkerFactory {
   static const Offset anchor = Offset(0.5, 1.0);
 
   /// Visual signature — two hubs with the same signature render identically.
-  static String signature(Hub hub) {
+  static String signature(Hub hub, HubVisualStatus status) {
     final states = hub.trafficLights
         .map((tl) => tl.currentState == TrafficLightState.green ? 'g' : 'r')
         .join();
-    return '${hub.isOnline ? "on" : "off"}|${hub.trafficLights.length}|$states';
+    return '${status.name}|${hub.trafficLights.length}|$states';
   }
 
-  static Future<BitmapDescriptor> build(Hub hub) async {
-    final key = signature(hub);
+  static Future<BitmapDescriptor> build(Hub hub, HubVisualStatus status) async {
+    final key = signature(hub, status);
     final cached = _cache[key];
     if (cached != null) return cached;
 
-    final bytes = await _drawPng(hub);
+    final bytes = await _drawPng(hub, status);
     final descriptor = BitmapDescriptor.bytes(
       bytes,
       imagePixelRatio: _scale,
@@ -54,7 +54,7 @@ class HubMarkerFactory {
     return descriptor;
   }
 
-  static Future<Uint8List> _drawPng(Hub hub) async {
+  static Future<Uint8List> _drawPng(Hub hub, HubVisualStatus status) async {
     final pxW = (_w * _scale).round();
     final pxH = (_h * _scale).round();
 
@@ -65,8 +65,9 @@ class HubMarkerFactory {
     );
     canvas.scale(_scale);
 
-    final isOnline = hub.isOnline;
-    final ringColor = isOnline ? AppColors.success : AppColors.textMuted;
+    final ringColor = _ringColor(status);
+    final glowAlpha = _glowAlpha(status);
+    final glowBlur = _glowBlur(status);
     final center = Offset(_w / 2, _w / 2 + 4);
     const double bodyRadius = 22;
     const double ringWidth = 3;
@@ -95,13 +96,13 @@ class HubMarkerFactory {
     );
 
     // Status-colored outer ring (acts as the visible "online" halo).
-    if (isOnline) {
+    if (glowAlpha > 0) {
       canvas.drawCircle(
         center,
         bodyRadius + 4,
         Paint()
-          ..color = ringColor.withValues(alpha: 0.35)
-          ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 4),
+          ..color = ringColor.withValues(alpha: glowAlpha)
+          ..maskFilter = MaskFilter.blur(BlurStyle.normal, glowBlur),
       );
     }
     canvas.drawCircle(
@@ -140,6 +141,33 @@ class HubMarkerFactory {
     picture.dispose();
     image.dispose();
     return data!.buffer.asUint8List();
+  }
+
+  static Color _ringColor(HubVisualStatus status) {
+    return switch (status) {
+      HubVisualStatus.aiConnected => AppColors.accent,
+      HubVisualStatus.auto => AppColors.success,
+      HubVisualStatus.aiNoData => AppColors.danger,
+      HubVisualStatus.noMac => AppColors.textMuted,
+    };
+  }
+
+  static double _glowAlpha(HubVisualStatus status) {
+    return switch (status) {
+      HubVisualStatus.aiConnected => 0.6,
+      HubVisualStatus.auto => 0.2,
+      HubVisualStatus.aiNoData => 0.35,
+      HubVisualStatus.noMac => 0,
+    };
+  }
+
+  static double _glowBlur(HubVisualStatus status) {
+    return switch (status) {
+      HubVisualStatus.aiConnected => 7,
+      HubVisualStatus.auto => 3,
+      HubVisualStatus.aiNoData => 4.5,
+      HubVisualStatus.noMac => 0,
+    };
   }
 
   static void _drawTrafficLightDots(

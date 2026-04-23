@@ -1,5 +1,9 @@
+import 'dart:convert';
+import 'dart:typed_data';
+
 import 'package:flutter/material.dart';
 import 'package:google_maps_flutter/google_maps_flutter.dart';
+import 'package:pointer_interceptor/pointer_interceptor.dart';
 import 'package:provider/provider.dart';
 import '../../models/hub.dart';
 import '../../models/traffic_light.dart';
@@ -22,6 +26,7 @@ class _HubDetailPanelState extends State<HubDetailPanel> {
   late TextEditingController _latController;
   late TextEditingController _lngController;
   late TextEditingController _intervalController;
+  late HubControlMode _controlMode;
 
   @override
   void initState() {
@@ -34,6 +39,7 @@ class _HubDetailPanelState extends State<HubDetailPanel> {
         TextEditingController(text: widget.hub.longitude.toStringAsFixed(6));
     _intervalController = TextEditingController(
         text: widget.hub.updateIntervalSeconds.toString());
+    _controlMode = widget.hub.controlMode;
   }
 
   @override
@@ -48,17 +54,20 @@ class _HubDetailPanelState extends State<HubDetailPanel> {
 
   void _saveHub() {
     final state = context.read<AppState>();
-    widget.hub.name = _nameController.text;
-    widget.hub.macAddress = _macController.text;
-    widget.hub.latitude =
-        double.tryParse(_latController.text) ?? widget.hub.latitude;
-    widget.hub.longitude =
-        double.tryParse(_lngController.text) ?? widget.hub.longitude;
+    final hub = state.hubs.firstWhere(
+      (h) => h.id == widget.hub.id,
+      orElse: () => widget.hub,
+    );
+    hub.name = _nameController.text;
+    hub.macAddress = _macController.text;
+    hub.latitude = double.tryParse(_latController.text) ?? hub.latitude;
+    hub.longitude = double.tryParse(_lngController.text) ?? hub.longitude;
     final parsedInterval = int.tryParse(_intervalController.text);
     if (parsedInterval != null && parsedInterval > 0) {
-      widget.hub.updateIntervalSeconds = parsedInterval;
+      hub.updateIntervalSeconds = parsedInterval;
     }
-    state.updateHub(widget.hub);
+    hub.controlMode = _controlMode;
+    state.updateHub(hub);
     Navigator.of(context).pop();
   }
 
@@ -171,83 +180,141 @@ class _HubDetailPanelState extends State<HubDetailPanel> {
 
   @override
   Widget build(BuildContext context) {
-    return Dialog(
-      backgroundColor: AppColors.panelBackground,
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-      child: Container(
-        width: 520,
-        constraints: const BoxConstraints(maxHeight: 700),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            _buildHeader(),
-            Flexible(
-              child: SingleChildScrollView(
-                padding: const EdgeInsets.all(20),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    if (widget.hub.lastPhotoBase64 != null)
+    return PointerInterceptor(
+      child: Dialog(
+        backgroundColor: AppColors.panelBackground,
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+        child: Container(
+          width: 520,
+          constraints: const BoxConstraints(maxHeight: 700),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              _buildHeader(),
+              Flexible(
+                child: SingleChildScrollView(
+                  padding: const EdgeInsets.all(20),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
                       _buildLastPhoto(),
-                    _buildSectionTitle('Configuration'),
-                    const SizedBox(height: 12),
-                    _buildTextField('Name', _nameController),
-                    const SizedBox(height: 10),
-                    _buildTextField('MAC Address', _macController,
-                        hint: 'AA:BB:CC:DD:EE:FF'),
-                    _buildSimMacHint(),
-                    const SizedBox(height: 10),
-                    Row(
-                      children: [
-                        Expanded(
-                          child: _buildTextField('Latitude', _latController,
-                              keyboard: TextInputType.number),
-                        ),
-                        const SizedBox(width: 10),
-                        Expanded(
-                          child: _buildTextField('Longitude', _lngController,
-                              keyboard: TextInputType.number),
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 8),
-                    SizedBox(
-                      width: double.infinity,
-                      child: OutlinedButton.icon(
-                        onPressed: _pickCoordinatesFromMap,
-                        icon: const Icon(Icons.map_outlined, size: 16),
-                        label: const Text('Pick LAT/LON From Map'),
-                        style: OutlinedButton.styleFrom(
-                          foregroundColor: AppColors.accent,
-                          side: BorderSide(
-                            color: AppColors.accent.withValues(alpha: 0.45),
+                      _buildSectionTitle('Configuration'),
+                      const SizedBox(height: 12),
+                      _buildTextField('Name', _nameController),
+                      const SizedBox(height: 10),
+                      _buildTextField('MAC Address', _macController,
+                          hint: 'AA:BB:CC:DD:EE:FF'),
+                      _buildSimMacHint(),
+                      const SizedBox(height: 10),
+                      Row(
+                        children: [
+                          Expanded(
+                            child: _buildTextField('Latitude', _latController,
+                                keyboard: TextInputType.number),
                           ),
-                          padding: const EdgeInsets.symmetric(vertical: 10),
+                          const SizedBox(width: 10),
+                          Expanded(
+                            child: _buildTextField('Longitude', _lngController,
+                                keyboard: TextInputType.number),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 8),
+                      SizedBox(
+                        width: double.infinity,
+                        child: OutlinedButton.icon(
+                          onPressed: _pickCoordinatesFromMap,
+                          icon: const Icon(Icons.map_outlined, size: 16),
+                          label: const Text('Pick LAT/LON From Map'),
+                          style: OutlinedButton.styleFrom(
+                            foregroundColor: AppColors.accent,
+                            side: BorderSide(
+                              color: AppColors.accent.withValues(alpha: 0.45),
+                            ),
+                            padding: const EdgeInsets.symmetric(vertical: 10),
+                          ),
                         ),
                       ),
-                    ),
-                    const SizedBox(height: 10),
-                    _buildTextField(
-                      'Photo Upload Interval (seconds)',
-                      _intervalController,
-                      keyboard: TextInputType.number,
-                      hint: '25',
-                    ),
-                    const SizedBox(height: 20),
-                    _buildSectionTitle('Traffic Lights'),
-                    const SizedBox(height: 12),
-                    _buildTrafficLightList(),
-                    const SizedBox(height: 12),
-                    _buildOverlaySetupButton(),
-                    const SizedBox(height: 20),
-                    _buildActions(),
-                  ],
+                      const SizedBox(height: 10),
+                      _buildTextField(
+                        'Photo Upload Interval (seconds)',
+                        _intervalController,
+                        keyboard: TextInputType.number,
+                        hint: '25',
+                      ),
+                      const SizedBox(height: 10),
+                      _buildControlModeSelector(),
+                      const SizedBox(height: 20),
+                      _buildSectionTitle('Traffic Lights'),
+                      const SizedBox(height: 12),
+                      _buildTrafficLightList(),
+                      const SizedBox(height: 12),
+                      _buildOverlaySetupButton(),
+                      const SizedBox(height: 20),
+                      _buildSectionTitle('Links'),
+                      const SizedBox(height: 12),
+                      _buildLinksList(),
+                      const SizedBox(height: 20),
+                      _buildActions(),
+                    ],
+                  ),
                 ),
               ),
-            ),
-          ],
+            ],
+          ),
         ),
       ),
+    );
+  }
+
+  Widget _buildControlModeSelector() {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        const Text(
+          'Control Mode',
+          style: TextStyle(
+            color: AppColors.textSecondary,
+            fontSize: 12,
+          ),
+        ),
+        const SizedBox(height: 8),
+        SegmentedButton<HubControlMode>(
+          segments: const [
+            ButtonSegment<HubControlMode>(
+              value: HubControlMode.ai,
+              label: Text('AI'),
+              icon: Icon(Icons.psychology_outlined, size: 16),
+            ),
+            ButtonSegment<HubControlMode>(
+              value: HubControlMode.auto,
+              label: Text('Auto'),
+              icon: Icon(Icons.autorenew, size: 16),
+            ),
+          ],
+          selected: {_controlMode},
+          onSelectionChanged: (selection) {
+            if (selection.isEmpty) return;
+            setState(() {
+              _controlMode = selection.first;
+            });
+          },
+          style: ButtonStyle(
+            foregroundColor: WidgetStateProperty.resolveWith((states) {
+              if (states.contains(WidgetState.selected)) {
+                return AppColors.accent;
+              }
+              return AppColors.textSecondary;
+            }),
+            backgroundColor: WidgetStateProperty.resolveWith((states) {
+              if (states.contains(WidgetState.selected)) {
+                return AppColors.accent.withValues(alpha: 0.15);
+              }
+              return AppColors.surfaceLight;
+            }),
+          ),
+        ),
+      ],
     );
   }
 
@@ -283,6 +350,7 @@ class _HubDetailPanelState extends State<HubDetailPanel> {
   }
 
   Widget _buildLastPhoto() {
+    final bytes = _decodePhotoBytes(widget.hub.lastPhotoBase64);
     return Container(
       height: 180,
       width: double.infinity,
@@ -292,18 +360,39 @@ class _HubDetailPanelState extends State<HubDetailPanel> {
         borderRadius: BorderRadius.circular(10),
         border: Border.all(color: AppColors.border),
       ),
-      child: const Center(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Icon(Icons.camera_alt_outlined, size: 36, color: AppColors.textMuted),
-            SizedBox(height: 8),
-            Text(
-              'Latest Camera Feed',
-              style: TextStyle(color: AppColors.textMuted, fontSize: 12),
+      clipBehavior: Clip.antiAlias,
+      child: bytes == null
+          ? _buildFeedPlaceholder()
+          : Image.memory(
+              bytes,
+              fit: BoxFit.cover,
+              gaplessPlayback: true,
+              errorBuilder: (_, __, ___) => _buildFeedPlaceholder(),
             ),
-          ],
-        ),
+    );
+  }
+
+  Uint8List? _decodePhotoBytes(String? b64) {
+    if (b64 == null || b64.isEmpty) return null;
+    try {
+      return base64Decode(b64);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Widget _buildFeedPlaceholder() {
+    return const Center(
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(Icons.camera_alt_outlined, size: 36, color: AppColors.textMuted),
+          SizedBox(height: 8),
+          Text(
+            'Latest Camera Feed',
+            style: TextStyle(color: AppColors.textMuted, fontSize: 12),
+          ),
+        ],
       ),
     );
   }
@@ -531,10 +620,77 @@ class _HubDetailPanelState extends State<HubDetailPanel> {
     );
   }
 
+  Widget _buildLinksList() {
+    return Consumer<AppState>(
+      builder: (context, state, _) {
+        final links = state.linksForHub(widget.hub.id);
+        if (links.isEmpty) {
+          return Container(
+            width: double.infinity,
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+            decoration: BoxDecoration(
+              color: AppColors.surfaceLight,
+              borderRadius: BorderRadius.circular(8),
+              border: Border.all(color: AppColors.border),
+            ),
+            child: const Text(
+              'No outgoing links from this hub yet',
+              style: TextStyle(color: AppColors.textMuted, fontSize: 12),
+            ),
+          );
+        }
+        return Column(
+          children: links.map((link) {
+            final toHub = state.hubs
+                .where((h) => h.id == link.toHubId)
+                .firstOrNull;
+            final toHubName = toHub?.name ?? 'Hub ${link.toHubId}';
+            return Container(
+              margin: const EdgeInsets.only(bottom: 6),
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+              decoration: BoxDecoration(
+                color: AppColors.surfaceLight,
+                borderRadius: BorderRadius.circular(8),
+                border: Border.all(color: AppColors.border),
+              ),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      'TL ${link.fromTrafficLightId} -> '
+                      '$toHubName / TL ${link.toTrafficLightId}',
+                      style: const TextStyle(
+                        color: AppColors.textSecondary,
+                        fontSize: 12,
+                      ),
+                    ),
+                  ),
+                  InkWell(
+                    onTap: () => state.removeLink(link.id),
+                    child: const Icon(
+                      Icons.delete_outline,
+                      size: 16,
+                      color: AppColors.danger,
+                    ),
+                  ),
+                ],
+              ),
+            );
+          }).toList(),
+        );
+      },
+    );
+  }
+
   void _openOverlayEditor() {
+    final state = context.read<AppState>();
+    final latestHub = state.hubs.firstWhere(
+      (h) => h.id == widget.hub.id,
+      orElse: () => widget.hub,
+    );
     Navigator.of(context).push(
       MaterialPageRoute(
-        builder: (_) => OverlayEditor(hub: widget.hub),
+        builder: (_) => OverlayEditor(hub: latestHub),
       ),
     );
   }

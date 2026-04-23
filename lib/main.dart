@@ -19,7 +19,10 @@ void main() async {
   final storage = StorageService();
   await storage.init();
 
-  final gemini = GeminiService(dotenv.env['GEMINI_API_KEY']);
+  final gemini = GeminiService(
+    dotenv.env['GEMINI_API_KEY'],
+    testMode: _envBool('AI_TEST_MODE'),
+  );
 
   final appState = AppState(storage: storage, gemini: gemini);
   appState.attachSimulation(SimulationService(appState));
@@ -31,6 +34,11 @@ void main() async {
       child: const AtlasApp(),
     ),
   );
+}
+
+bool _envBool(String key) {
+  final v = dotenv.env[key]?.trim().toLowerCase();
+  return v == '1' || v == 'true' || v == 'yes' || v == 'on';
 }
 
 class AtlasApp extends StatelessWidget {

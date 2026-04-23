@@ -4,6 +4,7 @@ import 'package:flutter/foundation.dart';
 import 'package:uuid/uuid.dart';
 import '../models/hub.dart';
 import '../models/traffic_light.dart';
+import '../models/traffic_link.dart';
 import '../models/hub_state_record.dart';
 import '../models/notification_item.dart';
 import '../services/gemini_service.dart';
@@ -14,6 +15,7 @@ import '../services/traffic_calculator.dart';
 import '../utils/constants.dart';
 
 class AppState extends ChangeNotifier {
+  static const _aiNoDataTimeout = Duration(seconds: 120);
   final StorageService _storage;
   final GeminiService _gemini;
   final _uuid = const Uuid();
@@ -31,6 +33,14 @@ class AppState extends ChangeNotifier {
 
   SimulationService? _simulation;
   StreamSubscription<List<Hub>>? _hubsSub;
+  StreamSubscription<List<TrafficLink>>? _linksSub;
+  Timer? _statusTicker;
+  final Map<String, int> _autoActiveIndexByHub = {};
+  final Map<String, DateTime> _autoNextSwitchAtByHub = {};
+  final Set<String> _aiNoZonesNotifiedHubIds = {};
+  final Map<String, Map<String, int>> _nonGreenStreakByHub = {};
+  bool _isLinkMode = false;
+  LinkEndpoint? _pendingLinkSource;
 
   AppState({
     required StorageService storage,
@@ -41,6 +51,8 @@ class AppState extends ChangeNotifier {
   @override
   void dispose() {
     _hubsSub?.cancel();
+    _linksSub?.cancel();
+    _statusTicker?.cancel();
     super.dispose();
   }
 
@@ -49,6 +61,14 @@ class AppState extends ChangeNotifier {
   List<NotificationItem> get notifications => List.unmodifiable(_notifications);
   Hub? get selectedHub => _selectedHub;
   bool get isLoading => _isLoading;
+  bool get isLinkMode => _isLinkMode;
+  LinkEndpoint? get pendingLinkSource => _pendingLinkSource;
+  final Map<String, TrafficLink> _linksById = {};
+  final Map<String, TrafficLink> _pendingLinkUpserts = {};
+  final Set<String> _pendingLinkDeletes = {};
+  List<TrafficLink> get trafficLinks =>
+      _linksById.values.toList(growable: false);
+  List<TrafficLink> linksForHub(String hubId) => _outgoingLinksForHub(hubId);
 
   int get totalHubs => _hubs.length;
   int get totalCameras => _hubs.fold(0, (sum, h) => sum + h.cameraCount);
@@ -97,9 +117,20 @@ class AppState extends ChangeNotifier {
     final initial = await Future.wait([
       _storage.loadHubs(),
       _storage.loadStateRecords(),
+      _storage.loadLinks(),
     ]);
     _hubs = initial[0] as List<Hub>;
     _stateRecords = initial[1] as List<HubStateRecord>;
+    final loadedLinks = initial[2] as List<TrafficLink>;
+    if (loadedLinks.isNotEmpty) {
+      _setLinks(loadedLinks);
+    } else {
+      // Migration fallback for legacy embedded links on hub docs.
+      final legacy = _hubs.expand((h) => h.outgoingLinks).toList(growable: false);
+      _setLinks(legacy);
+      unawaited(_migrateLegacyLinksToCollection());
+    }
+    _applyLinksProjectionToHubs();
 
     _addNotification(
       'System Online',
@@ -115,6 +146,7 @@ class AppState extends ChangeNotifier {
     // tab) changes something, we pick it up immediately. Local photo
     // bytes are never synced, so preserve them across merges.
     _hubsSub = _storage.watchHubs().listen(_onRemoteHubs);
+    _linksSub = _storage.watchLinks().listen(_onRemoteLinks);
 
     _isLoading = false;
     notifyListeners();
@@ -123,6 +155,13 @@ class AppState extends ChangeNotifier {
     // appears immediately. Preloading camera images can take a moment,
     // and we don't want the user staring at a white screen for it.
     unawaited(_bootSimulator());
+
+    // Keep derived status colors (AI timeout) and Auto cycle states fresh.
+    _statusTicker?.cancel();
+    _statusTicker = Timer.periodic(
+      const Duration(seconds: 1),
+      (_) => _onStatusTick(),
+    );
   }
 
   Future<void> _bootSimulator() async {
@@ -154,9 +193,30 @@ class AppState extends ChangeNotifier {
 
     final prev = _selectedHub;
     _hubs = remote;
+    _applyLinksProjectionToHubs();
+    final totalLinks = _hubs.fold<int>(0, (sum, h) => sum + h.outgoingLinks.length);
+    debugPrint('[Link] loaded hubs=${_hubs.length} links=$totalLinks');
+    _syncSafetyStreakState();
+    _clearInvalidLinkSelection();
     if (prev != null) {
       _selectedHub = _hubs.where((h) => h.id == prev.id).firstOrNull;
     }
+    notifyListeners();
+  }
+
+  void _onRemoteLinks(List<TrafficLink> remoteLinks) {
+    _setLinks(remoteLinks);
+    // Keep optimistic local mutations visible until write completes.
+    for (final entry in _pendingLinkUpserts.entries) {
+      _linksById[entry.key] = entry.value;
+    }
+    for (final linkId in _pendingLinkDeletes) {
+      _linksById.remove(linkId);
+    }
+    _applyLinksProjectionToHubs();
+    final totalLinks = _linksById.length;
+    debugPrint('[Link] loaded-links count=$totalLinks');
+    _clearInvalidLinkSelection();
     notifyListeners();
   }
 
@@ -187,14 +247,46 @@ class AppState extends ChangeNotifier {
   void updateHub(Hub hub) {
     final idx = _hubs.indexWhere((h) => h.id == hub.id);
     if (idx != -1) {
+      final prevMode = _hubs[idx].controlMode;
       _hubs[idx] = hub;
+      if (prevMode != hub.controlMode) {
+        if (prevMode == HubControlMode.ai &&
+            hub.controlMode == HubControlMode.auto) {
+          _resetHubRuntimeState(
+            hub,
+            clearAiNoDataMarker: true,
+            clearAutoCycleState: true,
+          );
+          _runAutoCycle(hub, now: DateTime.now(), forceInit: true);
+        } else if (prevMode == HubControlMode.auto &&
+            hub.controlMode == HubControlMode.ai) {
+          _resetHubRuntimeState(
+            hub,
+            restartAiNoDataWindow: true,
+            clearAutoCycleState: true,
+          );
+        }
+      }
       _storage.saveHubs(_hubs);
       notifyListeners();
     }
   }
 
-  void removeHub(String hubId) {
+  Future<void> removeHub(String hubId) async {
+    final hub = _hubs.where((h) => h.id == hubId).firstOrNull;
+    if (hub != null) {
+      _resetHubRuntimeState(hub, clearAiNoDataMarker: true);
+    }
+    _aiNoZonesNotifiedHubIds.remove(hubId);
+    _nonGreenStreakByHub.remove(hubId);
     _hubs.removeWhere((h) => h.id == hubId);
+    final touchedHubIds = _removeLinksForHubLocal(hubId);
+    await _storage.deleteLinksForHub(hubId);
+    await _persistLegacyLinksForHubIds(
+      touchedHubIds.where((id) => id != hubId).toSet(),
+      reason: 'cascade-remove-hub',
+    );
+    _clearInvalidLinkSelection();
     if (_selectedHub?.id == hubId) _selectedHub = null;
     _storage.saveHubs(_hubs);
     notifyListeners();
@@ -223,9 +315,17 @@ class AppState extends ChangeNotifier {
     }
   }
 
-  void removeTrafficLight(String hubId, String tlId) {
+  Future<void> removeTrafficLight(String hubId, String tlId) async {
     final hub = _hubs.firstWhere((h) => h.id == hubId);
     hub.trafficLights = hub.trafficLights.where((t) => t.id != tlId).toList();
+    final touchedHubIds = _removeLinksForTrafficLightLocal(hubId, tlId);
+    await _storage.deleteLinksForTrafficLight(hubId, tlId);
+    await _persistLegacyLinksForHubIds(
+      touchedHubIds,
+      reason: 'cascade-remove-traffic-light',
+    );
+    _nonGreenStreakByHub[hubId]?.remove(tlId);
+    _clearInvalidLinkSelection();
     _storage.saveHubs(_hubs);
     notifyListeners();
   }
@@ -249,12 +349,64 @@ class AppState extends ChangeNotifier {
   /// A hub board (real or simulated) pushes a fresh photo to ATLAS.
   /// ATLAS runs AI analysis + calculator and returns updated traffic light
   /// states (green/red) for that hub.
-  Future<void> submitHubPhoto(Hub hub, Uint8List? imageBytes) async {
+  Future<void> submitHubPhoto(
+    Hub hub,
+    Uint8List? imageBytes, {
+    bool runAi = true,
+  }) async {
+    final now = DateTime.now();
     if (imageBytes != null && imageBytes.isNotEmpty) {
       hub.lastPhotoBase64 = base64Encode(imageBytes);
     }
+    hub.lastPhotoAt = now;
     hub.isOnline = true;
+    debugPrint(
+      '[Feed] received hub=${hub.id} mac=${hub.macAddress} '
+      'bytes=${imageBytes?.length ?? 0}',
+    );
+    if (hub.controlMode == HubControlMode.auto) {
+      _resetHubRuntimeState(hub, clearAutoCycleState: true);
+      _runAutoCycle(hub, now: now, forceInit: true);
+      hub.lastUpdated = now;
+      _storage.saveHubs(_hubs);
+      notifyListeners();
+      return;
+    }
+    if (runAi) {
+      await runAiForHub(hub, imageBytes: imageBytes);
+      return;
+    }
+    hub.lastUpdated = now;
+    _storage.saveHubs(_hubs);
+    notifyListeners();
+  }
+
+  Future<void> runAiForHub(Hub hub, {Uint8List? imageBytes}) async {
+    if (!_canRunAiForHub(hub)) {
+      if (_aiNoZonesNotifiedHubIds.add(hub.id)) {
+        _addNotification(
+          'AI Skipped',
+          '${hub.name}: setup at least one zone before AI analysis',
+          NotificationSeverity.warning,
+        );
+      }
+      debugPrint(
+        '[AI] skipped hub=${hub.id} reason=no-zones lights=${hub.trafficLights.length}',
+      );
+      notifyListeners();
+      return;
+    }
+    _aiNoZonesNotifiedHubIds.remove(hub.id);
+    debugPrint(
+      '[AI] sent hub=${hub.id} mode=${hub.controlMode.name} '
+      'outLinks=${_outgoingLinksForHub(hub.id).length}',
+    );
     await _analyze(hub, imageBytes);
+  }
+
+  bool _canRunAiForHub(Hub hub) {
+    if (hub.trafficLights.isEmpty) return false;
+    return hub.trafficLights.any((tl) => tl.overlayPoints.length >= 3);
   }
 
   Future<void> _analyze(Hub hub, Uint8List? providedBytes) async {
@@ -273,6 +425,14 @@ class AppState extends ChangeNotifier {
           // the same polygon is rendered directly onto the photo below.
           'hasZone': tl.overlayPoints.length >= 3,
         }).toList();
+    final linksPayload = _outgoingLinksForHub(hub.id).map((l) {
+      return {
+        'fromHubId': l.fromHubId,
+        'fromTrafficLightId': l.fromTrafficLightId,
+        'toHubId': l.toHubId,
+        'toTrafficLightId': l.toTrafficLightId,
+      };
+    }).toList(growable: false);
 
     Uint8List rawBytes;
     if (providedBytes != null && providedBytes.isNotEmpty) {
@@ -305,10 +465,16 @@ class AppState extends ChangeNotifier {
       hubId: hub.id,
       imageBytes: bytes,
       trafficLightZones: zones,
+      outboundLinks: linksPayload,
     );
 
     if (result != null) {
-      final decisions = TrafficCalculator.calculate(result);
+        debugPrint(
+          '[AI] result hub=${hub.id} '
+          'vehicleCounts=${result.vehicleCounts.length}',
+        );
+      final decisions =
+          _applySafetyOverride(hub, TrafficCalculator.calculate(result));
       for (final decision in decisions) {
         final tl = hub.trafficLights
             .where((t) => t.id == decision.trafficLightId)
@@ -344,6 +510,361 @@ class AppState extends ChangeNotifier {
     }
   }
 
+  HubVisualStatus visualStatusForHub(Hub hub, {DateTime? now}) {
+    if (_gemini.isTestMode &&
+        hub.controlMode == HubControlMode.ai &&
+        hub.hasMac) {
+      return HubVisualStatus.aiConnected;
+    }
+    return hub.visualStatus(
+      now: now,
+      aiTimeout: _aiNoDataTimeout,
+    );
+  }
+
+  void _onStatusTick() {
+    final now = DateTime.now();
+    bool changed = false;
+    for (final hub in _hubs) {
+      if (hub.controlMode == HubControlMode.auto) {
+        changed = _runAutoCycle(hub, now: now) || changed;
+      }
+    }
+    if (changed) {
+      _storage.saveHubs(_hubs);
+    }
+    notifyListeners();
+  }
+
+  bool _runAutoCycle(
+    Hub hub, {
+    required DateTime now,
+    bool forceInit = false,
+  }) {
+    if (hub.trafficLights.isEmpty) {
+      _autoActiveIndexByHub.remove(hub.id);
+      _autoNextSwitchAtByHub.remove(hub.id);
+      return false;
+    }
+
+    int activeIndex = _autoActiveIndexByHub[hub.id] ?? 0;
+    activeIndex = activeIndex % hub.trafficLights.length;
+    DateTime? nextSwitchAt = _autoNextSwitchAtByHub[hub.id];
+
+    bool changed = false;
+    if (forceInit || nextSwitchAt == null) {
+      changed = _setAutoStates(hub, activeIndex) || changed;
+      final duration = hub.trafficLights[activeIndex].greenDuration.clamp(5, 300);
+      nextSwitchAt = now.add(Duration(seconds: duration));
+      _autoNextSwitchAtByHub[hub.id] = nextSwitchAt;
+      _autoActiveIndexByHub[hub.id] = activeIndex;
+      return changed;
+    }
+
+    if (!now.isBefore(nextSwitchAt)) {
+      activeIndex = (activeIndex + 1) % hub.trafficLights.length;
+      changed = _setAutoStates(hub, activeIndex) || changed;
+      final duration = hub.trafficLights[activeIndex].greenDuration.clamp(5, 300);
+      _autoActiveIndexByHub[hub.id] = activeIndex;
+      _autoNextSwitchAtByHub[hub.id] = now.add(Duration(seconds: duration));
+    }
+    return changed;
+  }
+
+  bool _setAutoStates(Hub hub, int activeIndex) {
+    var changed = false;
+    for (int i = 0; i < hub.trafficLights.length; i++) {
+      final target = i == activeIndex
+          ? TrafficLightState.green
+          : TrafficLightState.red;
+      final tl = hub.trafficLights[i];
+      if (tl.currentState != target) {
+        tl.currentState = target;
+        changed = true;
+      }
+    }
+    return changed;
+  }
+
+  void _resetHubRuntimeState(
+    Hub hub, {
+    bool clearAutoCycleState = true,
+    bool clearAiNoDataMarker = false,
+    bool restartAiNoDataWindow = false,
+  }) {
+    if (clearAutoCycleState) {
+      _autoActiveIndexByHub.remove(hub.id);
+      _autoNextSwitchAtByHub.remove(hub.id);
+    }
+    if (clearAiNoDataMarker) {
+      hub.lastPhotoAt = null;
+      hub.isOnline = false;
+    } else if (restartAiNoDataWindow) {
+      hub.lastPhotoAt = DateTime.now();
+      hub.isOnline = false;
+    }
+  }
+
+  void setLinkMode(bool enabled) {
+    _isLinkMode = enabled;
+    if (!enabled) _pendingLinkSource = null;
+    notifyListeners();
+  }
+
+  Future<void> selectLinkEndpoint(String hubId, String trafficLightId) async {
+    final endpoint = LinkEndpoint(hubId: hubId, trafficLightId: trafficLightId);
+    if (_pendingLinkSource == null) {
+      _pendingLinkSource = endpoint;
+      notifyListeners();
+      return;
+    }
+    final source = _pendingLinkSource!;
+    if (source.hubId == endpoint.hubId &&
+        source.trafficLightId == endpoint.trafficLightId) {
+      _pendingLinkSource = null;
+      notifyListeners();
+      return;
+    }
+    final srcHub = _hubs.where((h) => h.id == source.hubId).firstOrNull;
+    if (srcHub == null) {
+      _pendingLinkSource = null;
+      notifyListeners();
+      return;
+    }
+    final exists = _outgoingLinksForHub(source.hubId).any(
+      (l) =>
+          l.fromTrafficLightId == source.trafficLightId &&
+          l.toHubId == endpoint.hubId &&
+          l.toTrafficLightId == endpoint.trafficLightId,
+    );
+    if (!exists) {
+      final link = TrafficLink(
+        id: _uuid.v4(),
+        fromHubId: source.hubId,
+        fromTrafficLightId: source.trafficLightId,
+        toHubId: endpoint.hubId,
+        toTrafficLightId: endpoint.trafficLightId,
+        createdAt: DateTime.now(),
+      );
+      _pendingLinkUpserts[link.id] = link;
+      _linksById[link.id] = link;
+      _applyLinksProjectionToHubs();
+      final ok = await _storage.upsertLink(link);
+      _pendingLinkUpserts.remove(link.id);
+      if (!ok) {
+        _linksById.remove(link.id);
+        _applyLinksProjectionToHubs();
+        _addNotification(
+          'Link Persistence Failed',
+          'Could not persist link ${link.id}. Retry the action.',
+          NotificationSeverity.warning,
+        );
+      }
+      await _persistLegacyLinksForHubIds(
+        {link.fromHubId},
+        reason: 'create',
+      );
+      debugPrint(
+        '[Link] created ${link.fromHubId}:${link.fromTrafficLightId} -> '
+        '${link.toHubId}:${link.toTrafficLightId}',
+      );
+    }
+    _pendingLinkSource = null;
+    notifyListeners();
+  }
+
+  Future<void> removeLink(String linkId) async {
+    final removed = _linksById.remove(linkId);
+    if (removed == null) return;
+    _pendingLinkDeletes.add(linkId);
+    _applyLinksProjectionToHubs();
+    debugPrint('[Link] removed id=$linkId');
+    final ok = await _storage.deleteLink(linkId);
+    _pendingLinkDeletes.remove(linkId);
+    if (!ok) {
+      _linksById[removed.id] = removed;
+      _applyLinksProjectionToHubs();
+      _addNotification(
+        'Link Persistence Failed',
+        'Could not delete link $linkId from DB.',
+        NotificationSeverity.warning,
+      );
+    }
+    await _persistLegacyLinksForHubIds({removed.fromHubId}, reason: 'remove');
+    notifyListeners();
+  }
+
+  Future<void> _persistLegacyLinksForHubIds(
+    Set<String> hubIds, {
+    required String reason,
+  }) async {
+    for (final hubId in hubIds) {
+      final hub = _hubs.where((h) => h.id == hubId).firstOrNull;
+      if (hub == null) continue;
+      final links = _outgoingLinksForHub(hubId).length;
+      debugPrint(
+        '[Link] save-start reason=$reason hub=${hub.id} links=$links',
+      );
+      final ok = await _storage.saveHubOutgoingLinks(hub.id, _outgoingLinksForHub(hub.id));
+      if (!ok) {
+        _addNotification(
+          'Link Persistence Failed',
+          'Could not persist links for ${hub.name}. Retry the action.',
+          NotificationSeverity.warning,
+        );
+      }
+      debugPrint(
+        '[Link] save-done reason=$reason hub=${hub.id} links=$links ok=$ok',
+      );
+    }
+  }
+
+  List<TrafficLink> _outgoingLinksForHub(String hubId) {
+    final links = _linksById.values.where((l) => l.fromHubId == hubId).toList();
+    return _normalizeLinks(links);
+  }
+
+  void _applyLinksProjectionToHubs() {
+    for (final hub in _hubs) {
+      hub.outgoingLinks = _outgoingLinksForHub(hub.id);
+    }
+  }
+
+  void _setLinks(List<TrafficLink> links) {
+    _linksById
+      ..clear()
+      ..addEntries(
+        _normalizeLinks(links).map((l) => MapEntry(l.id, l)),
+      );
+  }
+
+  Set<String> _removeLinksForHubLocal(String hubId) {
+    final touched = <String>{};
+    final toRemove = _linksById.values
+        .where((l) => l.fromHubId == hubId || l.toHubId == hubId)
+        .toList(growable: false);
+    for (final link in toRemove) {
+      touched.add(link.fromHubId);
+      _linksById.remove(link.id);
+    }
+    _applyLinksProjectionToHubs();
+    return touched;
+  }
+
+  Set<String> _removeLinksForTrafficLightLocal(String hubId, String tlId) {
+    final touched = <String>{};
+    final toRemove = _linksById.values
+        .where(
+          (l) =>
+              (l.fromHubId == hubId && l.fromTrafficLightId == tlId) ||
+              (l.toHubId == hubId && l.toTrafficLightId == tlId),
+        )
+        .toList(growable: false);
+    for (final link in toRemove) {
+      touched.add(link.fromHubId);
+      _linksById.remove(link.id);
+    }
+    _applyLinksProjectionToHubs();
+    return touched;
+  }
+
+  Future<void> _migrateLegacyLinksToCollection() async {
+    if (_linksById.isEmpty) return;
+    for (final link in _linksById.values) {
+      await _storage.upsertLink(link);
+    }
+    final touchedHubIds = _linksById.values.map((l) => l.fromHubId).toSet();
+    await _persistLegacyLinksForHubIds(touchedHubIds, reason: 'migrate-legacy');
+  }
+
+  List<TrafficLink> _normalizeLinks(List<TrafficLink> links) {
+    final seen = <String>{};
+    final unique = <TrafficLink>[];
+    for (final l in links) {
+      final key =
+          '${l.fromHubId}|${l.fromTrafficLightId}|${l.toHubId}|${l.toTrafficLightId}';
+      if (!seen.add(key)) continue;
+      unique.add(l);
+    }
+    return unique;
+  }
+
+  void _clearInvalidLinkSelection() {
+    final pending = _pendingLinkSource;
+    if (pending == null) return;
+    final hub = _hubs.where((h) => h.id == pending.hubId).firstOrNull;
+    if (hub == null ||
+        hub.trafficLights.every((tl) => tl.id != pending.trafficLightId)) {
+      _pendingLinkSource = null;
+    }
+  }
+
+  void _syncSafetyStreakState() {
+    for (final hub in _hubs) {
+      final streak = _nonGreenStreakByHub.putIfAbsent(hub.id, () => {});
+      final liveIds = hub.trafficLights.map((tl) => tl.id).toSet();
+      streak.removeWhere((id, _) => !liveIds.contains(id));
+      for (final tl in hub.trafficLights) {
+        streak.putIfAbsent(tl.id, () => 0);
+      }
+    }
+    _nonGreenStreakByHub.removeWhere(
+      (hubId, _) => _hubs.every((h) => h.id != hubId),
+    );
+  }
+
+  List<TrafficDecision> _applySafetyOverride(
+    Hub hub,
+    List<TrafficDecision> decisions,
+  ) {
+    if (hub.trafficLights.isEmpty) return decisions;
+    _syncSafetyStreakState();
+    final streaks = _nonGreenStreakByHub.putIfAbsent(hub.id, () => {});
+    final isGreenById = <String, bool>{
+      for (final tl in hub.trafficLights) tl.id: false,
+    };
+    for (final d in decisions) {
+      isGreenById[d.trafficLightId] = d.newState == TrafficLightState.green;
+    }
+    for (final tl in hub.trafficLights) {
+      streaks[tl.id] = isGreenById[tl.id] == true ? 0 : (streaks[tl.id] ?? 0) + 1;
+    }
+    final threshold = hub.trafficLights.length;
+    final candidates = hub.trafficLights
+        .where((tl) => (streaks[tl.id] ?? 0) > threshold)
+        .toList();
+    if (candidates.isEmpty) return decisions;
+    candidates.sort((a, b) {
+      final ai = int.tryParse(a.id);
+      final bi = int.tryParse(b.id);
+      if (ai != null && bi != null) return ai.compareTo(bi);
+      if (ai != null) return -1;
+      if (bi != null) return 1;
+      return a.id.compareTo(b.id);
+    });
+    final forced = candidates.first;
+    debugPrint(
+      '[Safety] override hub=${hub.id} forcedGreen=${forced.id} '
+      'streak=${streaks[forced.id]} threshold=$threshold',
+    );
+    final durationById = {
+      for (final d in decisions) d.trafficLightId: d.suggestedGreenDuration,
+    };
+    final overridden = <TrafficDecision>[];
+    for (final tl in hub.trafficLights) {
+      overridden.add(
+        TrafficDecision(
+          trafficLightId: tl.id,
+          newState:
+              tl.id == forced.id ? TrafficLightState.green : TrafficLightState.red,
+          suggestedGreenDuration: durationById[tl.id] ?? tl.greenDuration,
+        ),
+      );
+    }
+    streaks[forced.id] = 0;
+    return overridden;
+  }
+
 
   void _addNotification(
     String title,
@@ -364,4 +885,14 @@ class AppState extends ChangeNotifier {
       _notifications = _notifications.sublist(0, 50);
     }
   }
+}
+
+class LinkEndpoint {
+  final String hubId;
+  final String trafficLightId;
+
+  const LinkEndpoint({
+    required this.hubId,
+    required this.trafficLightId,
+  });
 }

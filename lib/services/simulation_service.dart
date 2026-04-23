@@ -23,6 +23,7 @@ import 'dart:convert';
 
 import 'package:flutter/services.dart';
 
+import '../models/hub.dart';
 import '../providers/app_state.dart';
 
 const String _configAsset = 'simulation/hubs.json';
@@ -31,6 +32,7 @@ String _imageAsset(String slug, int n) =>
     'simulation/$slug/images/image_$n.png';
 
 class SimulationService {
+  static const _healthInterval = Duration(seconds: 5);
   final AppState appState;
 
   SimulationService(this.appState);
@@ -47,7 +49,8 @@ class SimulationService {
   final Map<String, int> _frameByMac = {};
 
   /// Per-MAC "next push due" timestamp (absolute).
-  final Map<String, DateTime> _nextDueByMac = {};
+  final Map<String, DateTime> _nextFeedDueByMac = {};
+  final Map<String, DateTime> _nextAiDueByMac = {};
 
   bool get isRunning => _timer != null;
 
@@ -73,7 +76,8 @@ class SimulationService {
   void stop() {
     _timer?.cancel();
     _timer = null;
-    _nextDueByMac.clear();
+    _nextFeedDueByMac.clear();
+    _nextAiDueByMac.clear();
   }
 
   Future<void> _loadConfig() async {
@@ -137,18 +141,25 @@ class SimulationService {
           appState.hubs.where((h) => h.macAddress == spec.macAddress);
       if (matches.isEmpty) {
         // Unpaired — forget its schedule.
-        _nextDueByMac.remove(spec.macAddress);
+        _nextFeedDueByMac.remove(spec.macAddress);
+        _nextAiDueByMac.remove(spec.macAddress);
         continue;
       }
       final hub = matches.first;
-      final intervalSec = hub.updateIntervalSeconds.clamp(1, 3600);
+      final intervalSec = hub.updateIntervalSeconds.clamp(1, 86400);
+      final aiInterval = Duration(seconds: intervalSec);
 
-      final due = _nextDueByMac[spec.macAddress];
-      final shouldFire = due == null || !now.isBefore(due);
-      if (!shouldFire) continue;
+      var feedDue = _nextFeedDueByMac[spec.macAddress];
+      feedDue ??= now.add(_healthInterval);
+      _nextFeedDueByMac[spec.macAddress] = feedDue;
+      final shouldSendFeed = !now.isBefore(feedDue);
 
-      _nextDueByMac[spec.macAddress] =
-          now.add(Duration(seconds: intervalSec));
+      var aiDue = _nextAiDueByMac[spec.macAddress];
+      aiDue ??= now.add(aiInterval);
+      _nextAiDueByMac[spec.macAddress] = aiDue;
+      final shouldRunAi = !now.isBefore(aiDue);
+
+      if (!shouldSendFeed && !shouldRunAi) continue;
 
       final imgs = _imagesByMac[spec.macAddress];
       Uint8List? bytes;
@@ -157,7 +168,21 @@ class SimulationService {
         bytes = imgs[frame % imgs.length];
         _frameByMac[spec.macAddress] = frame + 1;
       }
-      await appState.submitHubPhoto(hub, bytes);
+
+      if (shouldSendFeed) {
+        _nextFeedDueByMac[spec.macAddress] = now.add(_healthInterval);
+        await appState.submitHubPhoto(
+          hub,
+          bytes,
+          runAi: shouldRunAi && hub.controlMode == HubControlMode.ai,
+        );
+      } else if (shouldRunAi && hub.controlMode == HubControlMode.ai) {
+        await appState.runAiForHub(hub);
+      }
+
+      if (shouldRunAi) {
+        _nextAiDueByMac[spec.macAddress] = now.add(aiInterval);
+      }
     }
   }
 }

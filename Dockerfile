@@ -4,7 +4,9 @@ RUN apt-get update && apt-get install -y \
     curl git unzip xz-utils zip libglu1-mesa && \
     rm -rf /var/lib/apt/lists/*
 
-ARG FLUTTER_VERSION=3.32.0
+# Must ship Dart >= 3.11.4 (see pubspec.yaml). Older Flutter (e.g. 3.32)
+# bundled Dart 3.8 and `flutter pub get` failed in Docker.
+ARG FLUTTER_VERSION=3.41.7
 RUN git clone --branch ${FLUTTER_VERSION} --depth 1 https://github.com/flutter/flutter.git /flutter
 ENV PATH="/flutter/bin:/flutter/bin/cache/dart-sdk/bin:${PATH}"
 

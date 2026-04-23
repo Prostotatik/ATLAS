@@ -62,7 +62,11 @@ Create a `.env` file in the project root:
 ```
 GOOGLE_MAPS_API_KEY=your_google_maps_api_key
 GEMINI_API_KEY=your_gemini_api_key
+AI_TEST_MODE=false
 ```
+
+- `AI_TEST_MODE=true` — skip real Gemini API calls and use a built-in deterministic test response (camera `Latest Feed` still works).
+- `AI_TEST_MODE=false` — send frames to Gemini normally.
 
 Update `web/index.html` — replace `GOOGLE_MAPS_API_KEY_PLACEHOLDER` with your actual Google Maps API key.
 

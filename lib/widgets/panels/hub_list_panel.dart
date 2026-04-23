@@ -7,15 +7,22 @@ import '../draggable_panel.dart';
 import 'hub_detail_panel.dart';
 
 class HubListPanel extends StatelessWidget {
-  const HubListPanel({super.key});
+  final double initialX;
+  final double initialY;
+
+  const HubListPanel({
+    super.key,
+    this.initialX = 16,
+    this.initialY = 16,
+  });
 
   @override
   Widget build(BuildContext context) {
     return DraggablePanel(
       title: 'HUBS',
       icon: Icons.hub_outlined,
-      initialX: 16,
-      initialY: 16,
+      initialX: initialX,
+      initialY: initialY,
       width: 300,
       maxHeight: 500,
       child: Consumer<AppState>(
@@ -104,6 +111,13 @@ class HubListPanel extends StatelessWidget {
 
   Widget _buildHubTile(BuildContext context, AppState state, Hub hub) {
     final isSelected = state.selectedHub?.id == hub.id;
+    final status = state.visualStatusForHub(hub);
+    final statusColor = switch (status) {
+      HubVisualStatus.aiConnected => AppColors.accent,
+      HubVisualStatus.auto => AppColors.success,
+      HubVisualStatus.aiNoData => AppColors.danger,
+      HubVisualStatus.noMac => AppColors.textMuted,
+    };
     return InkWell(
       onTap: () {
         state.selectHub(hub);
@@ -130,7 +144,7 @@ class HubListPanel extends StatelessWidget {
               height: 8,
               decoration: BoxDecoration(
                 shape: BoxShape.circle,
-                color: hub.isOnline ? AppColors.success : AppColors.textMuted,
+                color: statusColor,
               ),
             ),
             const SizedBox(width: 12),
@@ -150,7 +164,7 @@ class HubListPanel extends StatelessWidget {
                   ),
                   const SizedBox(height: 2),
                   Text(
-                    '${hub.trafficLightCount} lights · ${hub.macAddress.isEmpty ? "No MAC" : hub.macAddress}',
+                    '${hub.trafficLightCount} lights · ${hub.controlMode.name.toUpperCase()} · ${hub.macAddress.isEmpty ? "No MAC" : hub.macAddress}',
                     style: const TextStyle(
                       color: AppColors.textMuted,
                       fontSize: 11,

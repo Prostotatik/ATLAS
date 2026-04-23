@@ -1,4 +1,9 @@
 import 'traffic_light.dart';
+import 'traffic_link.dart';
+
+enum HubControlMode { ai, auto }
+
+enum HubVisualStatus { noMac, auto, aiConnected, aiNoData }
 
 class Hub {
   final String id;
@@ -11,7 +16,10 @@ class Hub {
   String? lastPhotoBase64;
   String? overlayPhotoBase64;
   DateTime? lastUpdated;
+  DateTime? lastPhotoAt;
   bool isOnline;
+  HubControlMode controlMode;
+  List<TrafficLink> outgoingLinks;
 
   Hub({
     required this.id,
@@ -24,11 +32,29 @@ class Hub {
     this.lastPhotoBase64,
     this.overlayPhotoBase64,
     this.lastUpdated,
+    this.lastPhotoAt,
     this.isOnline = false,
+    this.controlMode = HubControlMode.ai,
+    this.outgoingLinks = const [],
   }) : name = name ?? 'Hub $id';
 
   int get cameraCount => 1;
   int get trafficLightCount => trafficLights.length;
+  bool get hasMac => macAddress.trim().isNotEmpty;
+
+  HubVisualStatus visualStatus({
+    DateTime? now,
+    Duration aiTimeout = const Duration(seconds: 120),
+  }) {
+    if (!hasMac) return HubVisualStatus.noMac;
+    if (controlMode == HubControlMode.auto) return HubVisualStatus.auto;
+    final current = now ?? DateTime.now();
+    if (lastPhotoAt == null) return HubVisualStatus.aiNoData;
+    final age = current.difference(lastPhotoAt!);
+    return age <= aiTimeout
+        ? HubVisualStatus.aiConnected
+        : HubVisualStatus.aiNoData;
+  }
 
   Map<String, dynamic> toJson() => {
         'id': id,
@@ -41,7 +67,10 @@ class Hub {
         'lastPhotoBase64': lastPhotoBase64,
         'overlayPhotoBase64': overlayPhotoBase64,
         'lastUpdated': lastUpdated?.toIso8601String(),
+        'lastPhotoAt': lastPhotoAt?.toIso8601String(),
         'isOnline': isOnline,
+        'controlMode': controlMode.name,
+        'outgoingLinks': outgoingLinks.map((l) => l.toJson()).toList(),
       };
 
   factory Hub.fromJson(Map<String, dynamic> json) => Hub(
@@ -61,6 +90,28 @@ class Hub {
         lastUpdated: json['lastUpdated'] != null
             ? DateTime.parse(json['lastUpdated'])
             : null,
+        lastPhotoAt: json['lastPhotoAt'] != null
+            ? DateTime.parse(json['lastPhotoAt'])
+            : null,
         isOnline: json['isOnline'] ?? false,
+        controlMode: HubControlMode.values.byName(
+          json['controlMode'] ?? HubControlMode.ai.name,
+        ),
+        outgoingLinks: (() {
+          final raw = json['outgoingLinks'];
+          if (raw is! Iterable) return <TrafficLink>[];
+          final parsed = <TrafficLink>[];
+          for (final entry in raw) {
+            if (entry is! Map) continue;
+            try {
+              parsed.add(
+                TrafficLink.fromJson(Map<String, dynamic>.from(entry)),
+              );
+            } catch (_) {
+              // Skip malformed legacy links instead of failing whole hub.
+            }
+          }
+          return parsed;
+        })(),
       );
 }
