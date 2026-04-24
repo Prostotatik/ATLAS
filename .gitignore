@@ -16,8 +16,8 @@ migrate_working_dir/
 *.iws
 .idea/
 
-# VS Code related
-.vscode/
+# Antigravity related
+.antigravity/
 
 # Flutter/Dart/Pub related
 **/doc/api/
@@ -46,3 +46,5 @@ app.*.map.json
 /android/app/debug
 /android/app/profile
 /android/app/release
+
+plan.md
